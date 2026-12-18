@@ -78,10 +78,7 @@ interface RestType<Required> extends RootProperties<Required> {
 }
 
 type AllTypes<Required> =
-  | StringType<Required>
-  | NumberType<Required>
-  | RestType<Required>
-  | ArrayType<Required>;
+  StringType<Required> | NumberType<Required> | RestType<Required> | ArrayType<Required>;
 
 type KeysOfUnion<T> = T extends T ? keyof T : never;
 
@@ -112,7 +109,7 @@ export type ValidationSchema = {
 };
 
 export type PropertySchema = {
-  type: string;
+  type?: string;
   minLength?: number;
   minValue?: number;
 };

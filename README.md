@@ -16,7 +16,7 @@ MikroValid is the JSON validator that cuts out all the bullshit:
 - Doesn't pollute your code with "convenient" APIs
 - Minimalist approach that will work for the majority of conventional-type objects
 - Meant to work effortlessly in both client- and server-side environments
-- Tiny (~2.6 KB gzipped) — ~5.5x smaller than Zod, and ~8x lighter to load
+- Tiny (~4.6 KB gzipped) — much smaller than Zod, and much lighter to load
 - Faster than Zod across every benchmarked scenario (flat, nested, deep, array, realistic, and invalid inputs)
 - Zero dependencies
 - Has 100% test coverage
@@ -93,6 +93,8 @@ Since version `1.0.3` both error formats have the same shape:
 [{ "key": "blip", "value": 123, "success": false, "error": "Invalid type" }]
 ```
 
+The `key` is the dotted path to the offending property (e.g. `details.name.fullName`). Failures on the `required` keyword use `""` as the key, as the error relates to the object as a whole.
+
 ### Using schemas
 
 The format is inspired by (but is not the same as, nor compliant with) [JSON Schema](https://json-schema.org).
@@ -121,6 +123,8 @@ A valid input for this particular schema is:
 Using the `schemaFrom()` method, you can easily generate schemas for your input. This is especially useful in a programmatic environment in which you can't decide or know before-hand what schema to create. Note that the generated schemas should work for the majority of cases, but you should try this functionality out before relying fully on it.
 
 Because the schema format is flat, keys that collide with reserved schema keywords (`type`, `required`, and `additionalProperties`) cannot hold both metadata and a property definition. When such keys are present in your input, `schemaFrom()` still counts them as required and won't flag them as additional properties, but leaves their types unconstrained. A warning about this is emitted unless you run in silent mode.
+
+Note that `schemaFrom()` skips `null` and `undefined` values (they are treated as missing data, consistently with the validator) and throws a `TypeError` when given a non-object input. Values whose types have no schema counterpart (e.g. `bigint`, `symbol`, or functions) are kept as unconstrained properties, and a warning is emitted about this. Inherited properties are never picked up, and keys that collide with the `__proto__` keyword cannot pollute the generated schema.
 
 #### Properties
 
@@ -358,7 +362,7 @@ This example shows 3 levels of nesting with objects.
   "properties": {
     "phone": {
       "type": "number",
-      "minValue": 1000
+      "maxValue": 100000
     }
   }
 }

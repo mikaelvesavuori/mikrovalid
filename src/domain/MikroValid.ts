@@ -1,51 +1,51 @@
 import type {
-  FirstLevelDefinition,
   PropertySchema,
   Result,
   RootDefinition,
-  SchemaDefinition,
   ValidationError,
   ValidationFormat,
   ValidationSchema,
-  ValidationTypes,
   ValidationValue
 } from '../interfaces/MikroValid.js';
 
 const RE_ALPHANUMERIC = /^[a-zA-Z0-9]+$/;
-const RE_NUMERIC = /^-?\d+(\.\d+)?$/;
-const RE_EMAIL = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$/;
-const RE_DATE = /^\d{4}-\d{2}-\d{2}$/;
-const RE_URL = /^(https?):\/\/[^\s$.?#].[^\s]*$/;
+const RE_NUMERIC = /^[-+]?\d+(\.\d+)?$/;
+const RE_EMAIL = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,63}$/;
+const RE_DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const RE_URL = /^(https?):\/\/[^\s$.?#].[^\s]*$/i;
 const RE_HEXCOLOR = /^#?([a-f0-9]{6}|[a-f0-9]{3})$/i;
+
+const VALID_TYPES = new Set(['string', 'number', 'boolean', 'object', 'array']);
 
 interface SchemaMeta {
   propKeys: string[];
-  requiredSet: Set<string>;
   requiredKeys: string[];
   hasRequired: boolean;
   additionalProperties: boolean;
-  schemaKeys: string[];
   schemaKeySet: Set<string>;
   propValidators: PropValidator[];
-  propMetas: (SchemaMeta | null)[];
-  propItems: (SchemaDefinition<any> | null)[];
+  propItems: (Record<string, any> | null)[];
   propItemsValidators: (PropValidator | null)[];
-  propSchemas: Record<string, any>[];
-  propValidatorMap: Map<string, PropValidator>;
+  propSchemas: (Record<string, any> | null)[];
 }
 
 type PropValidator = (path: string, value: ValidationValue, results: Result[]) => void;
+type Warn = (message: string) => void;
 
-const EMPTY_MAP = new Map<string, PropValidator>();
-const EMPTY_ERRORS: ValidationError[] = Object.freeze([]) as unknown as ValidationError[];
+const EMPTY_ERRORS = Object.freeze([]) as unknown as ValidationError[];
 
 /** Keys reserved for metadata in the root properties of generated schemas. */
-const ROOT_RESERVED_KEYS = new Set<string>(['required', 'additionalProperties']);
+const ROOT_RESERVED_KEYS = new Set<string>(['required', 'additionalProperties', '__proto__']);
 
 /** Keys reserved for metadata in generated, nested object schemas. */
-const NODE_RESERVED_KEYS = new Set<string>(['type', 'required', 'additionalProperties']);
+const NODE_RESERVED_KEYS = new Set<string>([
+  'type',
+  'required',
+  'additionalProperties',
+  '__proto__'
+]);
 
-function isPlainObject(input: any): boolean {
+function isPlainObject(input: any): input is Record<string, any> {
   return (
     input !== null &&
     typeof input === 'object' &&
@@ -54,61 +54,130 @@ function isPlainObject(input: any): boolean {
   );
 }
 
-function compilePropValidator(propSchema: Record<string, any>): PropValidator {
+function isDefined(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'number' && Number.isNaN(value)) return false;
+  return true;
+}
+
+function isDateString(input: string): boolean {
+  if (!RE_DATE.test(input)) return false;
+  const [year, month, day] = input.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+  );
+}
+
+const FORMAT_CHECKERS: Record<ValidationFormat, (input: string) => boolean> = {
+  alphanumeric: (input) => RE_ALPHANUMERIC.test(input),
+  numeric: (input) => RE_NUMERIC.test(input),
+  email: (input) => RE_EMAIL.test(input),
+  date: isDateString,
+  url: (input) => RE_URL.test(input),
+  hexColor: (input) => RE_HEXCOLOR.test(input)
+};
+
+function normalizeSchemaNode(node: unknown, key: string, warn: Warn): Record<string, any> | null {
+  // Shorthand syntax: a bare string is treated as a `type` declaration (e.g. `something:
+  // 'number'`). This is documented in the README as a convenience.
+  if (typeof node === 'string') return { type: node };
+  if (isPlainObject(node)) return node as Record<string, any>;
+  if (node === null || node === undefined) {
+    warn(
+      `Property '${key}' is missing a schema (got ${node === null ? 'null' : 'nothing'}). Skipping its validation.`
+    );
+    return null;
+  }
+  warn(
+    `Property '${key}' has an unsupported schema of type '${typeof node}'. Skipping its validation.`
+  );
+  return null;
+}
+
+function isLengthValid(min: number, input: ValidationValue, isMin: boolean): boolean {
+  let length: number | undefined;
+  if (Array.isArray(input)) length = input.length;
+  else if (typeof input === 'string' || typeof input === 'number' || typeof input === 'boolean')
+    length = String(input).length;
+
+  if (length === undefined) return true;
+  return isMin ? length >= min : length <= min;
+}
+
+function compilePropValidator(
+  propSchema: Record<string, any>,
+  key: string,
+  warn: Warn
+): PropValidator {
   const type = propSchema.type;
-  const format = typeof propSchema.format === 'string' ? propSchema.format : null;
-  const minLength = typeof propSchema.minLength === 'number' ? propSchema.minLength : null;
-  const maxLength = typeof propSchema.maxLength === 'number' ? propSchema.maxLength : null;
-  const minValue = typeof propSchema.minValue === 'number' ? propSchema.minValue : null;
-  const maxValue = typeof propSchema.maxValue === 'number' ? propSchema.maxValue : null;
+  const format =
+    typeof propSchema.format === 'string' ? (propSchema.format as ValidationFormat) : null;
+  const minLength =
+    typeof propSchema.minLength === 'number' && !Number.isNaN(propSchema.minLength)
+      ? propSchema.minLength
+      : null;
+  const maxLength =
+    typeof propSchema.maxLength === 'number' && !Number.isNaN(propSchema.maxLength)
+      ? propSchema.maxLength
+      : null;
+  const minValue =
+    typeof propSchema.minValue === 'number' && !Number.isNaN(propSchema.minValue)
+      ? propSchema.minValue
+      : null;
+  const maxValue =
+    typeof propSchema.maxValue === 'number' && !Number.isNaN(propSchema.maxValue)
+      ? propSchema.maxValue
+      : null;
   const matchesPattern =
     propSchema.matchesPattern instanceof RegExp ? propSchema.matchesPattern : null;
 
   let typeChecker: ((input: ValidationValue) => boolean) | null = null;
-  if (type) {
-    const types: string[] = Array.isArray(type) ? type : [type];
-    const checkers = types.map((t) => {
+  if (type !== undefined && type !== null) {
+    const types: unknown[] = Array.isArray(type) ? type : [type];
+    const checkers: ((input: ValidationValue) => boolean)[] = [];
+
+    for (const t of types) {
+      if (typeof t !== 'string' || !VALID_TYPES.has(t)) {
+        warn(`Property '${key}' has unknown type '${String(t)}'. It will never match.`);
+        checkers.push(() => false);
+        continue;
+      }
       switch (t) {
         case 'string':
-          return (input: ValidationValue) => typeof input === 'string';
+          checkers.push((input) => typeof input === 'string');
+          break;
         case 'number':
-          return (input: ValidationValue) =>
-            typeof input === 'number' && !Number.isNaN(input as number);
+          checkers.push((input) => typeof input === 'number' && !Number.isNaN(input as number));
+          break;
         case 'boolean':
-          return (input: ValidationValue) => typeof input === 'boolean';
+          checkers.push((input) => typeof input === 'boolean');
+          break;
         case 'object':
-          return (input: ValidationValue) => isPlainObject(input);
+          checkers.push((input) => isPlainObject(input));
+          break;
         case 'array':
-          return (input: ValidationValue) => Array.isArray(input);
-        default:
-          return () => false;
+          checkers.push((input) => Array.isArray(input));
+          break;
       }
-    });
+    }
+
     typeChecker = (input: ValidationValue) => checkers.some((c) => c(input));
   }
 
   let formatChecker: ((input: string) => boolean) | null = null;
   if (format) {
-    switch (format) {
-      case 'alphanumeric':
-        formatChecker = (input) => RE_ALPHANUMERIC.test(input);
-        break;
-      case 'numeric':
-        formatChecker = (input) => RE_NUMERIC.test(input);
-        break;
-      case 'email':
-        formatChecker = (input) => RE_EMAIL.test(input);
-        break;
-      case 'date':
-        formatChecker = (input) => RE_DATE.test(input);
-        break;
-      case 'url':
-        formatChecker = (input) => RE_URL.test(input);
-        break;
-      case 'hexColor':
-        formatChecker = (input) => RE_HEXCOLOR.test(input);
-        break;
+    if (Object.hasOwn(FORMAT_CHECKERS, format)) {
+      formatChecker = FORMAT_CHECKERS[format];
+    } else {
+      warn(`Property '${key}' has unknown format '${format}'. It will be ignored.`);
     }
+  }
+
+  if (propSchema.matchesPattern !== undefined && !matchesPattern) {
+    warn(
+      `Property '${key}' has an invalid 'matchesPattern' (expected a RegExp). It will be ignored.`
+    );
   }
 
   return (path: string, value: ValidationValue, results: Result[]) => {
@@ -118,76 +187,26 @@ function compilePropValidator(propSchema: Record<string, any>): PropValidator {
     if (formatChecker && !formatChecker(value as string))
       results.push({ key: path, value, success: false, error: 'Invalid format' });
 
-    if (minLength && !isMinLen(minLength, value))
+    if (minLength !== null && !isLengthValid(minLength, value, true))
       results.push({ key: path, value, success: false, error: 'Length too short' });
 
-    if (maxLength && !isMaxLen(maxLength, value))
+    if (maxLength !== null && !isLengthValid(maxLength, value, false))
       results.push({ key: path, value, success: false, error: 'Length too long' });
 
-    if (minValue && !isMinVal(minValue, value as number))
+    if (minValue !== null && !((value as number) >= minValue))
       results.push({ key: path, value, success: false, error: 'Value too small' });
 
-    if (maxValue && !isMaxVal(maxValue, value as number))
+    if (maxValue !== null && !((value as number) <= maxValue))
       results.push({ key: path, value, success: false, error: 'Value too large' });
 
-    if (matchesPattern && !matchesPattern.test(value as string))
-      results.push({ key: path, value, success: false, error: 'Pattern does not match' });
-  };
-}
-
-function isMinLen(minLength: number, input: ValidationValue) {
-  if (Array.isArray(input)) return input.length >= minLength;
-  return input?.toString().length >= minLength;
-}
-
-function isMaxLen(maxLength: number, input: ValidationValue) {
-  if (Array.isArray(input)) return input.length <= maxLength;
-  return input?.toString().length <= maxLength;
-}
-
-function isMinVal(minValue: number, input: number) {
-  return input >= minValue;
-}
-
-function isMaxVal(maxValue: number, input: number) {
-  return input <= maxValue;
-}
-
-function checkType(expected: ValidationTypes, input: ValidationValue): boolean {
-  if (!Array.isArray(expected)) expected = [expected];
-  return expected.some((type) => {
-    switch (type) {
-      case 'string':
-        return typeof input === 'string';
-      case 'number':
-        return typeof input === 'number' && !Number.isNaN(input);
-      case 'boolean':
-        return typeof input === 'boolean';
-      case 'object':
-        return isPlainObject(input);
-      case 'array':
-        return Array.isArray(input);
-      default:
-        return false;
+    if (matchesPattern) {
+      // A global or sticky regex is stateful; reset it so repeated validations are
+      // deterministic regardless of how the caller constructed the RegExp.
+      matchesPattern.lastIndex = 0;
+      if (!matchesPattern.test(value as string))
+        results.push({ key: path, value, success: false, error: 'Pattern does not match' });
     }
-  });
-}
-
-function checkFormat(expected: ValidationFormat, input: string): boolean {
-  switch (expected) {
-    case 'alphanumeric':
-      return RE_ALPHANUMERIC.test(input);
-    case 'numeric':
-      return RE_NUMERIC.test(input);
-    case 'email':
-      return RE_EMAIL.test(input);
-    case 'date':
-      return RE_DATE.test(input);
-    case 'url':
-      return RE_URL.test(input);
-    case 'hexColor':
-      return RE_HEXCOLOR.test(input);
-  }
+  };
 }
 
 export class MikroValid {
@@ -196,60 +215,92 @@ export class MikroValid {
    */
   private readonly isSilent: boolean;
 
-  private propertyPath: string = '';
-
   private metaCache = new WeakMap<object, SchemaMeta>();
 
   constructor(isSilent = false) {
     this.isSilent = isSilent;
   }
 
-  private getMeta(schema: Record<string, any>): SchemaMeta {
-    let meta = this.metaCache.get(schema);
-    if (meta) return meta;
+  private warn(message: string) {
+    if (!this.isSilent) console.warn(message);
+  }
 
-    const schemaKeys = Object.keys(schema);
-    const propKeys: string[] = [];
-    for (const key of schemaKeys) {
-      if (key !== 'required' && key !== 'additionalProperties') propKeys.push(key);
+  private getMeta(schemaNode: Record<string, any>): SchemaMeta {
+    const cached = this.metaCache.get(schemaNode);
+    if (cached) return cached;
+
+    const isObjectNode = typeof schemaNode.type === 'string' || Array.isArray(schemaNode.type);
+
+    const schemaKeys = Object.keys(schemaNode);
+    const propKeys = schemaKeys.filter((key) => {
+      if (key === 'required' || key === 'additionalProperties') return false;
+      // When the node declares a `type`, the `type` key is schema metadata, not a data
+      // key. A root properties node has no own string `type`, so a data key called
+      // `type` there is still treated as a regular property.
+      if (key === 'type' && isObjectNode) return false;
+      return true;
+    });
+
+    const rawRequired = schemaNode.required;
+    const requiredKeys: string[] = [];
+    if (rawRequired !== undefined) {
+      if (Array.isArray(rawRequired)) {
+        for (const entry of rawRequired) {
+          if (typeof entry === 'string') requiredKeys.push(entry);
+          else this.warn(`Ignoring non-string entry in 'required' (got ${JSON.stringify(entry)}).`);
+        }
+      } else {
+        this.warn(
+          `Ignoring invalid 'required' (expected an array of strings, got '${typeof rawRequired}').`
+        );
+      }
     }
+
+    const rawAdditionalProperties = schemaNode.additionalProperties;
+    let additionalProperties = true;
+    if (typeof rawAdditionalProperties === 'boolean')
+      additionalProperties = rawAdditionalProperties;
+    else if (rawAdditionalProperties !== undefined)
+      this.warn(
+        `Ignoring invalid 'additionalProperties' (expected a boolean, got '${typeof rawAdditionalProperties}').`
+      );
 
     const propValidators: PropValidator[] = [];
-    const propMetas: (SchemaMeta | null)[] = [];
-    const propItems: (SchemaDefinition<any> | null)[] = [];
+    const propItems: (Record<string, any> | null)[] = [];
     const propItemsValidators: (PropValidator | null)[] = [];
-    const propSchemas: Record<string, any>[] = [];
-    const propValidatorMap = new Map<string, PropValidator>();
+    const propSchemas: (Record<string, any> | null)[] = [];
 
     for (const key of propKeys) {
-      const propSchema = schema[key];
-      const isObj = typeof propSchema === 'object' && propSchema !== null;
-      const validator = compilePropValidator(propSchema);
-      propValidators.push(validator);
-      propValidatorMap.set(key, validator);
-      propMetas.push(isObj ? this.getMeta(propSchema) : null);
-      const items = propSchema?.items ?? null;
-      propItems.push(items);
-      propItemsValidators.push(items ? compilePropValidator(items) : null);
-      propSchemas.push(propSchema);
+      const normalized = normalizeSchemaNode(schemaNode[key], key, (msg) => this.warn(msg));
+      propSchemas.push(normalized);
+      propValidators.push(
+        normalized ? compilePropValidator(normalized, key, (msg) => this.warn(msg)) : () => {}
+      );
+      const items = normalized?.items;
+      const normalizedItems =
+        items !== undefined
+          ? normalizeSchemaNode(items, `${key}.items`, (msg) => this.warn(msg))
+          : null;
+      propItems.push(normalizedItems);
+      propItemsValidators.push(
+        normalizedItems
+          ? compilePropValidator(normalizedItems, `${key}.items`, (msg) => this.warn(msg))
+          : null
+      );
     }
 
-    meta = {
+    const meta: SchemaMeta = {
       propKeys,
-      requiredSet: new Set(schema.required || []),
-      requiredKeys: schema.required || [],
-      hasRequired: (schema.required || []).length > 0,
-      additionalProperties: schema.additionalProperties ?? true,
-      schemaKeys,
+      requiredKeys,
+      hasRequired: requiredKeys.length > 0,
+      additionalProperties,
       schemaKeySet: new Set(schemaKeys),
       propValidators,
-      propMetas,
       propItems,
       propItemsValidators,
-      propSchemas,
-      propValidatorMap
+      propSchemas
     };
-    this.metaCache.set(schema, meta);
+    this.metaCache.set(schemaNode, meta);
     return meta;
   }
 
@@ -302,9 +353,9 @@ export class MikroValid {
   ) {
     if (!input) throw new Error('Missing input!');
 
-    this.updatePropertyPath();
-
-    const { results, errors } = this.validate(schema.properties, input);
+    const results: Result[] = [];
+    const errors: ValidationError[] = [];
+    this.validate(schema.properties, input, results, errors, '');
 
     if (errors.length === 0) {
       const failed: Result[] = [];
@@ -312,7 +363,7 @@ export class MikroValid {
         if (!results[i].success) failed.push(results[i]);
       }
       if (failed.length === 0) return { errors: EMPTY_ERRORS, success: true };
-      return { errors: failed, success: false };
+      return { errors: failed as ValidationError[], success: false };
     }
 
     const aggregatedErrors = this.compileErrors(results, errors);
@@ -335,24 +386,23 @@ export class MikroValid {
    * @description This is the main recursive loop that checks
    * all fields/properties and any nested objects.
    */
-  private validate<Schema extends Record<string, any>>(
-    schema: FirstLevelDefinition<Schema>,
+  private validate(
+    schema: unknown,
     input: Record<string, any>,
-    results: Result[] = [],
-    errors: ValidationError[] = []
+    results: Result[],
+    errors: ValidationError[],
+    path: string
   ) {
-    const meta = this.getMeta(schema as Record<string, any>);
+    const normalized = normalizeSchemaNode(schema, '(schema)', (msg) => this.warn(msg));
+    if (!normalized) return { results, errors };
+
+    const meta = this.getMeta(normalized);
 
     if (meta.hasRequired) {
       errors = this.checkForRequiredKeysErrors(meta.requiredKeys, input, errors);
     }
     if (!meta.additionalProperties) {
-      errors = this.checkForDisallowedProperties(
-        Object.keys(input),
-        meta.schemaKeySet,
-        errors,
-        false
-      );
+      errors = this.checkForDisallowedProperties(input, meta.schemaKeySet, errors, path);
     }
 
     const propKeys = meta.propKeys;
@@ -362,39 +412,31 @@ export class MikroValid {
       const key = propKeys[i];
       const inputKey: ValidationValue = input[key];
 
-      if (meta.requiredSet.has(key)) {
-        const innerMeta = meta.propMetas[i];
-        if (innerMeta?.hasRequired) {
-          errors = this.checkForRequiredKeysErrors(
-            innerMeta.requiredKeys,
-            inputKey as Record<string, any>,
-            errors
-          );
-        }
-      }
+      // Undefined or null values are treated as absent. The `required` check (above) is
+      // responsible for reporting them when the property is required.
+      if (!isDefined(inputKey)) continue;
 
-      if (this.isDefined(inputKey)) {
-        const innerMeta = meta.propMetas[i];
-        this.handleValidationCompiled(
-          key,
-          inputKey,
-          meta.propSchemas[i],
-          meta.propValidators[i],
-          meta.propItems[i],
-          meta.propItemsValidators[i],
-          innerMeta ? innerMeta.propValidatorMap : EMPTY_MAP,
+      const childPath = path ? `${path}.${key}` : key;
+      const validator = meta.propValidators[i];
+      const childSchema = meta.propSchemas[i];
+
+      validator(childPath, inputKey, results);
+
+      if (Array.isArray(inputKey)) {
+        const itemsValidator = meta.propItemsValidators[i];
+        if (meta.propItems[i] && itemsValidator) {
+          for (const arrayItem of inputKey as unknown[]) {
+            itemsValidator(childPath, arrayItem as ValidationValue, results);
+          }
+        }
+      } else if (isPlainObject(inputKey) && isPlainObject(childSchema)) {
+        this.validate(
+          childSchema as Record<string, any>,
+          inputKey as Record<string, any>,
           results,
-          errors
+          errors,
+          childPath
         );
-
-        if (innerMeta && !innerMeta.additionalProperties && isPlainObject(inputKey)) {
-          errors = this.checkForDisallowedProperties(
-            Object.keys(inputKey),
-            innerMeta.schemaKeySet,
-            errors,
-            false
-          );
-        }
       }
     }
 
@@ -402,55 +444,24 @@ export class MikroValid {
   }
 
   /**
-   * @description Updates the internal `propertyPath` value. This is used
-   * when outputting the full path to the key where any errors are found.
-   */
-  private updatePropertyPath(key?: string, startValue = '') {
-    if (!key) {
-      this.propertyPath = '';
-      return;
-    }
-
-    if (startValue) {
-      this.propertyPath = `${startValue}.${key}`;
-    } else if (this.propertyPath) {
-      this.propertyPath = `${this.propertyPath}.${key}`;
-    } else {
-      this.propertyPath = key;
-    }
-  }
-
-  /**
-   * @description Checks if a value is actually defined as a non-null value.
-   */
-  private isDefined(value: unknown) {
-    if (value === 0 && typeof value === 'number') return true;
-    if (value === '' || typeof value === 'boolean') return true;
-    return !!value;
-  }
-
-  /**
    * @description Checks if there are required keys and adds errors if needed.
    */
   private checkForRequiredKeysErrors(
-    schema: string[],
+    requiredKeys: string[],
     input: Record<string, any>,
     errors: ValidationError[]
   ) {
-    if (!this.areRequiredKeysPresent(schema, input)) {
-      const inputKeys = input ? Object.keys(input) : [];
-      const missingKeys = this.findNonOverlappingElements(schema, inputKeys);
+    const missingKeys: string[] = [];
+    for (const key of requiredKeys) {
+      if (!Object.hasOwn(input, key) || !isDefined(input[key])) missingKeys.push(key);
+    }
 
-      const message =
-        missingKeys.length > 0
-          ? `Missing the required key: '${missingKeys.join(', ')}'!`
-          : `Missing values for required keys: '${inputKeys.filter((key) => !input[key]).join(', ')}'!`;
-
+    if (missingKeys.length > 0) {
       errors.push({
         key: '',
         value: input,
         success: false,
-        error: message
+        error: `Missing the required key: '${missingKeys.join(', ')}'!`
       });
     }
 
@@ -461,158 +472,36 @@ export class MikroValid {
    * @description Checks if there are disallowed properties and adds errors if needed.
    */
   private checkForDisallowedProperties(
-    inputKeys: string[],
+    input: Record<string, any>,
     propertyKeys: Set<string>,
     errors: ValidationError[],
-    isAdditionalsOk: boolean
+    path: string
   ) {
-    if (!isAdditionalsOk) {
-      const additionals = inputKeys.filter((value: string) => !propertyKeys.has(value));
-      if (additionals.length > 0)
-        errors.push({
-          key: `${propertyKeys}`,
-          value: inputKeys,
-          success: false,
-          error: `Has additional (disallowed) properties: '${additionals.join(', ')}'!`
-        });
+    const additionals: string[] = [];
+    for (const key of Object.keys(input)) {
+      // Nullish values are treated as absent, consistent with the rest of the validator.
+      if (!isDefined(input[key])) continue;
+      if (!propertyKeys.has(key)) additionals.push(key);
     }
+
+    if (additionals.length > 0)
+      errors.push({
+        key: path,
+        value: additionals,
+        success: false,
+        error: `Has additional (disallowed) properties: '${additionals.join(', ')}'!`
+      });
 
     return errors;
   }
 
   /**
-   * @description Runs validation in the right way, based on whether the
-   * input is an object or not. Uses pre-compiled validators.
-   */
-  private handleValidationCompiled(
-    key: string,
-    inputKey: ValidationValue,
-    propertyKey: Record<string, any>,
-    validator: PropValidator,
-    itemsSchema: SchemaDefinition<any> | null,
-    itemsValidator: PropValidator | null,
-    validatorMap: Map<string, PropValidator>,
-    results: Result[],
-    errors: ValidationError[]
-  ) {
-    this.updatePropertyPath(key);
-
-    validator(this.propertyPath, inputKey, results);
-
-    if (Array.isArray(inputKey) && itemsSchema != null && itemsValidator) {
-      for (const arrayItem of inputKey as unknown[]) {
-        itemsValidator(this.propertyPath, arrayItem as ValidationValue, results);
-      }
-      this.updatePropertyPath();
-    } else if (isPlainObject(inputKey)) {
-      const objInput = inputKey as Record<string, any>;
-      const keys = Object.keys(objInput);
-      const currentPath = this.propertyPath;
-
-      for (const innerKey of keys) {
-        this.updatePropertyPath(innerKey, currentPath);
-
-        const innerValue = objInput[innerKey];
-        const innerSchema = propertyKey[innerKey];
-
-        if (Array.isArray(innerValue) && innerSchema?.items != null) {
-          const itemsSchema = innerSchema.items;
-          for (const arrayItem of innerValue as unknown[]) {
-            this.pushValidationErrors(
-              this.propertyPath,
-              itemsSchema,
-              arrayItem as ValidationValue,
-              results
-            );
-          }
-          this.updatePropertyPath();
-        } else {
-          const innerValidator = validatorMap.get(innerKey);
-          if (innerValidator) {
-            innerValidator(this.propertyPath, innerValue, results);
-          } else {
-            this.pushValidationErrors(this.propertyPath, innerSchema, innerValue, results);
-          }
-        }
-
-        if (isPlainObject(innerSchema) && isPlainObject(innerValue)) {
-          this.validate(innerSchema, innerValue as Record<string, any>, results, errors);
-        }
-      }
-    } else {
-      this.updatePropertyPath();
-    }
-  }
-
-  /**
-   * @description Return a list of all unique, non-overlapping elements from an array.
-   */
-  private findNonOverlappingElements(target: string[], truth: string[]) {
-    const truthSet = new Set(truth);
-    return target.filter((value: string) => !truthSet.has(value));
-  }
-
-  /**
-   * @description Checks if all required keys are present in the input object and that they have a defined value.
-   */
-  private areRequiredKeysPresent(requiredKeys: string[], input: Record<string, any> = {}) {
-    if (requiredKeys.length === 0) return true;
-    for (const key of requiredKeys) {
-      if (!(key in input) || !this.isDefined(input[key])) return false;
-    }
-    return true;
-  }
-
-  /**
-   * @description Validates a single property and pushes any errors directly into the results array.
-   */
-  private pushValidationErrors<Schema extends Record<string, any>>(
-    key: string,
-    properties: SchemaDefinition<Schema>,
-    value: ValidationValue,
-    results: Result[]
-  ) {
-    if (!properties) {
-      if (!this.isSilent)
-        console.warn(`Missing property '${properties}' for match '${value}'. Skipping...`);
-      results.push({ key, value, success: true, error: '' });
-      return;
-    }
-
-    const props = properties as Record<string, any>;
-    const type = props.type;
-    const format = typeof props.format === 'string' ? props.format : null;
-    const minLength = typeof props.minLength === 'number' ? props.minLength : null;
-    const maxLength = typeof props.maxLength === 'number' ? props.maxLength : null;
-    const minValue = typeof props.minValue === 'number' ? props.minValue : null;
-    const maxValue = typeof props.maxValue === 'number' ? props.maxValue : null;
-    const matchesPattern =
-      props.matchesPattern instanceof RegExp ? props.matchesPattern : undefined;
-
-    if (type && !checkType(type, value))
-      results.push({ key, value, success: false, error: 'Invalid type' });
-
-    if (format && !checkFormat(format as ValidationFormat, value as string))
-      results.push({ key, value, success: false, error: 'Invalid format' });
-
-    if (minLength && !isMinLen(minLength, value))
-      results.push({ key, value, success: false, error: 'Length too short' });
-
-    if (maxLength && !isMaxLen(maxLength, value))
-      results.push({ key, value, success: false, error: 'Length too long' });
-
-    if (minValue && !isMinVal(minValue, value as number))
-      results.push({ key, value, success: false, error: 'Value too small' });
-
-    if (maxValue && !isMaxVal(maxValue, value as number))
-      results.push({ key, value, success: false, error: 'Value too large' });
-
-    if (matchesPattern && !matchesPattern.test(value as string))
-      results.push({ key, value, success: false, error: 'Pattern does not match' });
-  }
-
-  /**
    * @description Generates a functional validation schema from the provided input.
+   *
+   * Supports plain objects and arrays only. `null` and `undefined` values are skipped
+   * (they are indistinguishable from missing data to the validator). Values of types that
+   * have no corresponding schema type (e.g. bigint, symbol, functions) are kept as
+   * unconstrained properties and a warning is emitted.
    *
    * @example
    * import { MikroValid } from 'mikrovalid';
@@ -633,6 +522,8 @@ export class MikroValid {
    * mikrovalid.schemaFrom(input);
    */
   public schemaFrom(input: any): ValidationSchema {
+    if (!isPlainObject(input)) throw new TypeError('schemaFrom expects a plain object input.');
+
     const schema: ValidationSchema = {
       properties: {
         additionalProperties: false,
@@ -642,8 +533,16 @@ export class MikroValid {
 
     const properties = schema.properties as Record<string, any>;
 
-    for (const key in input) {
+    for (const key of Object.keys(input)) {
       const value = input[key];
+
+      // Nullish values are treated as absent by the validator, so they are skipped here as
+      // well to keep generated schemas round-trip safe.
+      if (value === null || value === undefined) {
+        this.warn(`Skipping '${key}' as it has a ${value === null ? 'null' : 'undefined'} value.`);
+        continue;
+      }
+
       properties.required.push(key);
 
       if (ROOT_RESERVED_KEYS.has(key)) {
@@ -651,13 +550,16 @@ export class MikroValid {
         continue;
       }
 
-      if (Array.isArray(value)) properties[key] = this.generateArraySchema(value);
-      else if (typeof value === 'object' && value !== null)
-        properties[key] = this.generateNestedObjectSchema(value);
-      else properties[key] = this.generatePropertySchema(value);
+      properties[key] = this.generateValueSchema(value, key);
     }
 
     return schema;
+  }
+
+  private generateValueSchema(value: unknown, key: string): ValidationSchema {
+    if (Array.isArray(value)) return this.generateArraySchema(value);
+    if (isPlainObject(value)) return this.generateNestedObjectSchema(value);
+    return this.generatePropertySchema(value, key) as unknown as ValidationSchema;
   }
 
   private generateArraySchema(array: unknown[]): ValidationSchema {
@@ -672,10 +574,10 @@ export class MikroValid {
       if (allOfSameType) {
         if (Array.isArray(firstElement)) {
           schema.items = this.generateArraySchema(firstElement);
-        } else if (typeof firstElement === 'object') {
+        } else if (isPlainObject(firstElement)) {
           schema.items = this.generateNestedObjectSchema(firstElement as Record<string, any>);
         } else {
-          const items = this.generatePropertySchema(firstElement);
+          const items = this.generatePropertySchema(firstElement, '(array item)');
           if (items.type === 'string' && cleanedArray.some((element) => element === ''))
             delete items.minLength;
           schema.items = items;
@@ -697,8 +599,14 @@ export class MikroValid {
       required: []
     };
 
-    for (const key in input) {
+    for (const key of Object.keys(input)) {
       const value = input[key];
+
+      if (value === null || value === undefined) {
+        this.warn(`Skipping '${key}' as it has a ${value === null ? 'null' : 'undefined'} value.`);
+        continue;
+      }
+
       schema.required.push(key);
 
       if (NODE_RESERVED_KEYS.has(key)) {
@@ -706,26 +614,33 @@ export class MikroValid {
         continue;
       }
 
-      if (Array.isArray(value)) schema[key] = this.generateArraySchema(value);
-      else if (typeof value === 'object' && value !== null)
-        schema[key] = this.generateNestedObjectSchema(value);
-      else schema[key] = this.generatePropertySchema(value);
+      schema[key] = this.generateValueSchema(value, key);
     }
 
     return schema as ValidationSchema;
   }
 
-  private generatePropertySchema(value: unknown): PropertySchema {
+  private generatePropertySchema(value: unknown, key: string): PropertySchema {
     const type: string = typeof value;
-    const schema: Record<string, any> = { type };
 
     switch (type) {
-      case 'string':
+      case 'string': {
+        const schema: Record<string, any> = { type };
         if (value !== '') schema.minLength = 1;
-        break;
+        return schema as PropertySchema;
+      }
+      case 'number':
+      case 'boolean':
+        return { type };
+      default:
+        // No matching schema type exists for this value (e.g. bigint, symbol, function).
+        // Keep the property unconstrained instead of generating a schema that can never
+        // pass, and tell the caller about it.
+        this.warn(
+          `Property '${key}' has an unsupported type '${type}'. It will be unconstrained in the generated schema.`
+        );
+        return {} as PropertySchema;
     }
-
-    return schema as PropertySchema;
   }
 
   /**

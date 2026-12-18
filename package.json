@@ -1,7 +1,7 @@
 {
   "name": "mikrovalid",
   "description": "MikroValid is the JSON validator that cuts out all the bullshit.",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "author": "Mikael Vesavuori",
   "license": "MIT",
   "type": "module",
@@ -30,12 +30,9 @@
   },
   "homepage": "https://github.com/mikaelvesavuori/mikrovalid#readme",
   "files": [
-    "/lib",
-    "!/lib/**/*.map",
-    "!/tests"
+    "/lib"
   ],
   "scripts": {
-    "start": "npx ts-node src/index.ts",
     "test": "npx vitest run --coverage",
     "test:watch": "npx vitest",
     "build": "npm run clean && tsup src --format esm,cjs --dts && mv dist lib",
@@ -47,12 +44,12 @@
     "lint:check": "npx biome check ./src ./tests"
   },
   "devDependencies": {
-    "@biomejs/biome": "2",
-    "@types/node": "24",
-    "@vitest/coverage-v8": "5",
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^26.6.12",
+    "@vitest/coverage-v8": "^5.1.2",
     "husky": "9",
     "tsup": "8",
     "typescript": "6",
-    "vitest": "5"
+    "vitest": "^5.1.2"
   }
 }

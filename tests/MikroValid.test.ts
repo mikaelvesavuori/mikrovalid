@@ -19,19 +19,13 @@ describe('Settings', () => {
       new MikroValid(true).test(
         {
           properties: {
-            inside: {
-              type: 'object',
-              thing: {
-                type: 'string'
-              },
-              additionalProperties: false
+            field: {
+              type: 'unknownType'
             }
           }
-        },
+        } as any,
         {
-          inside: {
-            somethingElse: '...?'
-          }
+          field: 'something'
         }
       );
 
@@ -51,19 +45,13 @@ describe('Settings', () => {
       new MikroValid(false).test(
         {
           properties: {
-            inside: {
-              type: 'object',
-              thing: {
-                type: 'string'
-              },
-              additionalProperties: false
+            field: {
+              type: 'unknownType'
             }
           }
-        },
+        } as any,
         {
-          inside: {
-            somethingElse: '...?'
-          }
+          field: 'something'
         }
       );
 
@@ -647,6 +635,12 @@ describe('Other handling', () => {
     const expected = [
       { key: 'age', value: '26', success: false, error: 'Invalid type' },
       { key: 'preferences.doodad', value: {}, success: false, error: 'Invalid type' },
+      {
+        key: 'preferences.things',
+        value: [1, '2', 3],
+        success: false,
+        error: 'Length too short'
+      },
       { key: 'preferences.things', value: 1, success: false, error: 'Invalid type' },
       { key: 'preferences.things', value: 3, success: false, error: 'Invalid type' },
       {
@@ -792,13 +786,11 @@ describe('Other handling', () => {
     const { success, errors } = mikrovalid.test(schema as any, inputItem);
 
     expect(success).toBe(false);
-    expect(errors[0].error).toBe(
-      "Missing values for required keys: 'domain, error, service, system, version'!"
-    );
+    expect(errors[0].error).toBe("Missing the required key: 'domain, system, service, version'!");
   });
 
   test('It should not treat 0 (zero) as an undefined value for a required key', () => {
-    const { success, errors } = mikrovalid.test(
+    const { success } = mikrovalid.test(
       {
         properties: {
           position: { type: 'number' },
@@ -809,8 +801,6 @@ describe('Other handling', () => {
         position: 0
       }
     );
-
-    console.log('errors', errors);
 
     expect(success).toBe(true);
   });
@@ -2153,5 +2143,707 @@ describe('Error handling', () => {
         undefined as any
       );
     }).toThrow();
+  });
+});
+
+/**
+ * REGRESSION TESTS
+ */
+describe('Regression tests', () => {
+  test('It should not leak the property path of an object key into a following scalar key', () => {
+    const { errors } = mikrovalid.test(
+      {
+        properties: {
+          inside: {
+            type: 'object',
+            thing: {
+              type: 'string'
+            }
+          },
+          work: {
+            type: 'number'
+          }
+        }
+      },
+      {
+        inside: {
+          thing: 123
+        },
+        work: 'not-a-number'
+      }
+    );
+
+    expect(errors).toMatchObject([
+      { key: 'inside.thing', value: 123, success: false, error: 'Invalid type' },
+      { key: 'work', value: 'not-a-number', success: false, error: 'Invalid type' }
+    ]);
+  });
+
+  test('It should check the required keys of a non-required nested object with an empty value', () => {
+    const { success, errors } = mikrovalid.test(
+      {
+        properties: {
+          inside: {
+            type: 'object',
+            required: ['thing'],
+            thing: {
+              type: 'string'
+            }
+          }
+        }
+      },
+      {
+        inside: {}
+      }
+    );
+
+    expect(success).toBe(false);
+    expect(errors[0].error).toBe("Missing the required key: 'thing'!");
+  });
+
+  test('It should not report a missing key when the nested object provides it', () => {
+    const { success } = mikrovalid.test(
+      {
+        properties: {
+          inside: {
+            type: 'object',
+            required: ['thing'],
+            thing: {
+              type: 'string'
+            }
+          }
+        }
+      },
+      {
+        inside: {
+          thing: 'scary monster'
+        }
+      }
+    );
+
+    expect(success).toBe(true);
+  });
+
+  test('It should not crash when a required object-typed key has a non-object value', () => {
+    const { success, errors } = mikrovalid.test(
+      {
+        properties: {
+          personal: {
+            type: 'object',
+            required: ['name'],
+            name: {
+              type: 'string'
+            }
+          },
+          required: ['personal']
+        }
+      },
+      {
+        personal: 42
+      }
+    );
+
+    expect(success).toBe(false);
+    expect(errors.length).toBeGreaterThan(0);
+  });
+
+  test('It should not crash when a property schema is null and should warn', () => {
+    let warnCalled = false;
+    const originalWarn = console.warn;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            a: null
+          }
+        } as any,
+        {
+          a: 'x'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should enforce minLength of 0 and maxValue of 0 when set explicitly', () => {
+    const ok = mikrovalid.test(
+      {
+        properties: {
+          value: {
+            type: 'string',
+            minLength: 0
+          }
+        }
+      },
+      {
+        value: ''
+      }
+    );
+    expect(ok.success).toBe(true);
+
+    const tooLarge = mikrovalid.test(
+      {
+        properties: {
+          value: {
+            type: 'number',
+            maxValue: 0
+          }
+        }
+      },
+      {
+        value: 5
+      }
+    );
+    expect(tooLarge.success).toBe(false);
+
+    const exact = mikrovalid.test(
+      {
+        properties: {
+          value: {
+            type: 'number',
+            maxValue: 0
+          }
+        }
+      },
+      {
+        value: 0
+      }
+    );
+    expect(exact.success).toBe(true);
+  });
+
+  test('It should be deterministic when using a matchesPattern with the global flag', () => {
+    const schema = {
+      properties: {
+        field: {
+          type: 'string',
+          matchesPattern: /^abc$/g
+        }
+      }
+    };
+
+    for (let i = 0; i < 5; i++) {
+      expect(mikrovalid.test(schema, { field: 'abc' }).success).toBe(true);
+    }
+  });
+
+  test('It should reject calendar-invalid dates but accept valid ones', () => {
+    const testDate = (date: string) =>
+      mikrovalid.test(
+        {
+          properties: {
+            date: {
+              type: 'string',
+              format: 'date'
+            }
+          }
+        },
+        {
+          date
+        }
+      ).success;
+
+    expect(testDate('2024-02-29')).toBe(true);
+    expect(testDate('2024-01-01')).toBe(true);
+    expect(testDate('2023-02-29')).toBe(false);
+    expect(testDate('2024-02-30')).toBe(false);
+    expect(testDate('2024-13-01')).toBe(false);
+    expect(testDate('9999-99-99')).toBe(false);
+  });
+
+  test('It should accept email addresses with TLDs longer than 4 characters', () => {
+    const { success } = mikrovalid.test(
+      {
+        properties: {
+          email: {
+            type: 'string',
+            format: 'email'
+          }
+        }
+      },
+      {
+        email: 'sam@example.technology'
+      }
+    );
+
+    expect(success).toBe(true);
+  });
+
+  test('It should support the shorthand string schema syntax', () => {
+    const failing = mikrovalid.test(
+      {
+        properties: {
+          something: 'number'
+        }
+      } as any,
+      {
+        something: 'not a number'
+      }
+    );
+    expect(failing.success).toBe(false);
+
+    const passing = mikrovalid.test(
+      {
+        properties: {
+          something: 'number'
+        }
+      } as any,
+      {
+        something: 42
+      }
+    );
+    expect(passing.success).toBe(true);
+  });
+
+  test('It should enforce constraints on nested arrays', () => {
+    const { errors } = mikrovalid.test(
+      {
+        properties: {
+          data: {
+            type: 'object',
+            things: {
+              type: 'array',
+              minLength: 5,
+              items: {
+                type: 'string'
+              }
+            }
+          }
+        }
+      },
+      {
+        data: {
+          things: ['a', 'b']
+        }
+      }
+    );
+
+    expect(errors.some((error) => error.error === 'Length too short')).toBe(true);
+  });
+
+  test('It should not let __proto__ keys pollute the generated schema object', () => {
+    const input = JSON.parse('{"__proto__": {"deep": 1}, "own": "value"}');
+    const schema = mikrovalid.schemaFrom(input) as any;
+
+    expect(Object.getPrototypeOf(schema.properties)).toBe(Object.prototype);
+    expect(schema.properties.own).toEqual({ type: 'string', minLength: 1 });
+    expect(({} as any).deep).toBeUndefined();
+  });
+
+  test('It should skip null and undefined values when generating a schema', () => {
+    const schema = mikrovalid.schemaFrom({ a: undefined, b: null, c: 'value' }) as any;
+
+    expect(schema.properties.required).toEqual(['c']);
+    expect(schema.properties.a).toBeUndefined();
+    expect(schema.properties.b).toBeUndefined();
+
+    const { success } = mikrovalid.test(schema, { a: undefined, b: null, c: 'value' } as any);
+    expect(success).toBe(true);
+  });
+
+  test('It should keep unsupported property types unconstrained when generating a schema', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const input = { big: BigInt(123) };
+      const schema = new MikroValid(true).schemaFrom(input as any) as any;
+
+      expect(schema.properties.required).toEqual(['big']);
+      expect(schema.properties.big).toEqual({});
+
+      const silent = new MikroValid(true);
+      expect(silent.test(schema, input as any).success).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about unsupported property types when generating a schema', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+      new MikroValid(false).schemaFrom({ big: BigInt(123) } as any);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should throw when schemaFrom is given a non-object input', () => {
+    expect(() => mikrovalid.schemaFrom(null)).toThrow(TypeError);
+    expect(() => mikrovalid.schemaFrom([1, 2, 3] as any)).toThrow(TypeError);
+    expect(() => mikrovalid.schemaFrom('a string' as any)).toThrow(TypeError);
+  });
+
+  test('It should treat nullish values as absent for additionalProperties checks', () => {
+    const { success } = mikrovalid.test(
+      {
+        properties: {
+          first: {
+            type: 'string'
+          },
+          additionalProperties: false
+        }
+      },
+      {
+        first: 'the first',
+        something: null
+      } as any
+    );
+
+    expect(success).toBe(true);
+  });
+
+  test('It should warn about an unknown type and reject the input', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            field: {
+              type: 'strnig'
+            }
+          }
+        } as any,
+        {
+          field: 'something'
+        }
+      );
+
+      expect(success).toBe(false);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about an unknown format and ignore it', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            field: {
+              type: 'string',
+              format: 'notAFormat'
+            }
+          }
+        } as any,
+        {
+          field: 'something'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about an invalid matchesPattern and ignore it', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      new MikroValid(false).test(
+        {
+          properties: {
+            field: {
+              type: 'string',
+              matchesPattern: 'abc'
+            }
+          }
+        } as any,
+        {
+          field: 'abc'
+        }
+      );
+
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about an invalid required declaration and ignore it', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            field: {
+              type: 'string'
+            },
+            required: 'field'
+          }
+        } as any,
+        {
+          field: 'abc'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about non-string entries in required and ignore them', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            field: {
+              type: 'string'
+            },
+            required: ['field', 123]
+          }
+        } as any,
+        {
+          field: 'abc'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about an invalid additionalProperties declaration and ignore it', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            field: {
+              type: 'string'
+            },
+            additionalProperties: 'no'
+          }
+        } as any,
+        {
+          field: 'abc',
+          extra: 'allowed'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about an unsupported schema node and skip it', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            field: 42
+          }
+        } as any,
+        {
+          field: 'abc'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+});
+
+describe('Regression tests coverage', () => {
+  test('It should warn about an unknown type in array items and reject the input', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            things: {
+              type: 'array',
+              items: {
+                type: 'strnig'
+              }
+            }
+          }
+        } as any,
+        {
+          things: ['abc']
+        }
+      );
+
+      expect(success).toBe(false);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn about an invalid array items schema and skip it', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            things: {
+              type: 'array',
+              items: null
+            }
+          }
+        } as any,
+        {
+          things: ['abc']
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should skip null and undefined values in nested objects when generating a schema', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const schema = new MikroValid(false).schemaFrom({
+        user: { a: null, b: undefined, c: 'value' }
+      }) as any;
+
+      expect(schema.properties.user.required).toEqual(['c']);
+      expect(schema.properties.user.a).toBeUndefined();
+      expect(schema.properties.user.b).toBeUndefined();
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+});
+
+describe('Regression tests (continued)', () => {
+  test('It should treat NaN values as absent', () => {
+    const { success, errors } = mikrovalid.test(
+      {
+        properties: {
+          field: {
+            type: 'number'
+          },
+          required: ['field']
+        }
+      },
+      {
+        field: Number.NaN
+      }
+    );
+
+    expect(success).toBe(false);
+    expect(errors[0].error).toBe("Missing the required key: 'field'!");
+  });
+
+  test('It should warn about an undefined property schema and skip it', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: {
+            field: undefined
+          }
+        } as any,
+        {
+          field: 'abc'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('It should warn and pass when the properties node itself is not a valid schema', () => {
+    const originalWarn = console.warn;
+    let warnCalled = false;
+
+    try {
+      console.warn = () => (warnCalled = true);
+
+      const { success } = new MikroValid(false).test(
+        {
+          properties: null
+        } as any,
+        {
+          field: 'abc'
+        }
+      );
+
+      expect(success).toBe(true);
+      expect(warnCalled).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 });
